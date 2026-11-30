@@ -93,7 +93,7 @@ def prepare_category_image(raw: bytes, *, size: int = OUTPUT_SIZE, quality: int 
     on white, never cropped or stretched. Applies the camera's EXIF rotation, flattens
     transparency (a cutout PNG) onto white, and never upscales past the source.
     """
-    return prepare_product_image(raw, size=size, quality=quality)
+    return prepare_product_image(raw, size=size, quality=quality, margin=0, trim=False)
 
 
 def prepare_banner_image(raw: bytes, *, size: tuple[int, int] = BANNER_SIZE, quality: int = 85) -> PreparedImage:
@@ -115,14 +115,42 @@ def prepare_banner_image(raw: bytes, *, size: tuple[int, int] = BANNER_SIZE, qua
     return PreparedImage(data=_encode(image, quality), content_type=CONTENT_TYPE, size=width, height=height)
 
 
-def prepare_product_image(raw: bytes, *, size: int = OUTPUT_SIZE, quality: int = 85) -> PreparedImage:
+PRODUCT_MARGIN = 0.06  # share of the canvas left empty on each side around the product
+WHITE_TOLERANCE = 18  # how far from pure white a pixel may be and still count as background
+
+
+def _trim_background(image: Image.Image) -> Image.Image:
+    """Crop away near-white margins (studio shots and web photos often have wide ones), so the product
+    itself is what gets centred. A picture with no such margin, or one that is nothing but white, is
+    returned unchanged."""
+    gray = image.convert("L")
+    # Pixels clearly darker than white become foreground.
+    mask = gray.point(lambda v: 255 if v < 255 - WHITE_TOLERANCE else 0)
+    box = mask.getbbox()
+    if not box:
+        return image
+    left, top, right, bottom = box
+    if (right - left) < 8 or (bottom - top) < 8:
+        return image  # a few stray pixels: not a product
+    return image.crop(box)
+
+
+def prepare_product_image(
+    raw: bytes, *, size: int = OUTPUT_SIZE, quality: int = 85, margin: float = PRODUCT_MARGIN, trim: bool = True
+) -> PreparedImage:
     """Validate ``raw`` and return a square WebP with the whole product visible on white.
 
-    Unlike category images this never crops: a bottle or a box shot is shrunk to fit and centred on
-    white, so nothing is cut off and the card's white background blends in. Never upscaled past the
-    source; the canvas is the larger side of the picture, at most ``size``.
+    Unlike category images this never crops the product: white margins around it are trimmed, then it
+    is shrunk to fit with an even margin (``PRODUCT_MARGIN``) and centred on a white square, so a bottle
+    and a wide box look equally tidy in the app's cards. Never upscaled past the source; the canvas is
+    the larger side of the picture, at most ``size``. Category pictures reuse this with no margin and
+    no trimming, so their cutouts fill the tile as before.
     """
     image = _load(raw, min_side=MIN_SIDE)
     side = min(size, max(image.size))
-    image = ImageOps.pad(image, (side, side), method=Image.Resampling.LANCZOS, color=(255, 255, 255), centering=(0.5, 0.5))
-    return PreparedImage(data=_encode(image, quality), content_type=CONTENT_TYPE, size=side)
+    product = _trim_background(image) if trim else image
+    inner = max(1, round(side * (1 - 2 * margin)))
+    product = ImageOps.contain(product, (inner, inner), method=Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (side, side), (255, 255, 255))
+    canvas.paste(product, ((side - product.width) // 2, (side - product.height) // 2))
+    return PreparedImage(data=_encode(canvas, quality), content_type=CONTENT_TYPE, size=side)

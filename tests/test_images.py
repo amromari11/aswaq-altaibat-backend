@@ -7,7 +7,7 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
-from utils.images import ImageRejected, MAX_UPLOAD_BYTES, prepare_category_image
+from utils.images import PRODUCT_MARGIN, ImageRejected, MAX_UPLOAD_BYTES, prepare_category_image
 
 
 def encode(image: Image.Image, fmt: str = "PNG", **kw) -> bytes:
@@ -186,9 +186,25 @@ def test_product_picture_keeps_the_whole_product_on_white():
     img = decode(out.data).convert("RGB")
     assert img.size == (600, 600) and (out.size, out.height) == (600, None)
     mid = img.height // 2
-    assert img.getpixel((10, mid))[0] > 200 and img.getpixel((10, mid))[2] < 120       # red survived at the edge
-    assert img.getpixel((img.width - 10, mid))[2] > 200 and img.getpixel((img.width - 10, mid))[0] < 120
+    edge = round(600 * PRODUCT_MARGIN)  # the even margin around the product
+    assert min(img.getpixel((edge // 2, mid))) > 240, "white margin outside the product"
+    assert img.getpixel((edge + 8, mid))[0] > 200 and img.getpixel((edge + 8, mid))[2] < 120       # red survived at the edge
+    assert img.getpixel((img.width - edge - 8, mid))[2] > 200 and img.getpixel((img.width - edge - 8, mid))[0] < 120
     assert min(img.getpixel((300, 5))) > 240 and min(img.getpixel((300, img.height - 5))) > 240  # white bars top and bottom
+
+
+def test_product_picture_trims_wide_white_margins_and_centres_the_product():
+    shot = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    shot.paste((20, 120, 20), (700, 700, 900, 900))  # a small product in the bottom-right corner
+    img = decode(prepare_product_image(encode(shot)).data).convert("RGB")
+    assert img.size == (600, 600)
+    assert img.getpixel((300, 300))[1] > 90 and img.getpixel((300, 300))[0] < 60, "the product now fills the middle"
+    assert min(img.getpixel((10, 10))) > 240 and min(img.getpixel((590, 590))) > 240, "even white margin all round"
+
+
+def test_an_all_white_picture_is_left_alone():
+    out = prepare_product_image(encode(Image.new("RGB", (400, 400), (255, 255, 255))))
+    assert decode(out.data).size == (400, 400)
 
 
 def test_product_picture_is_not_upscaled():

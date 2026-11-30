@@ -476,6 +476,23 @@ def fetch_products_by_ids(ids: list[str]) -> list[dict]:
     return rows
 
 
+def fetch_products_missing_images(offset: int = 0, limit: int = 25, term: str = "") -> tuple[list[dict], int]:
+    """Active products with no picture, by Arabic name, one page at a time; plus how many there are
+    (optionally only those whose name or SKU contains ``term``)."""
+    query = (
+        get_supabase()
+        .table("products")
+        .select(PRODUCT_IMAGE_FIELDS, count="exact")
+        .is_("image_url", "null")
+        .eq("is_active", True)
+    )
+    term = _clean_filter_term(term or "")
+    if len(term) >= 2:
+        query = query.or_(f"name.ilike.%{term}%,name_ar.ilike.%{term}%,sku.ilike.%{term}%")
+    res = query.order("name_ar").range(offset, offset + limit - 1).execute()
+    return res.data or [], res.count or 0
+
+
 @st.cache_data(ttl="30s")
 def count_products_with_image() -> int:
     """Products that have a picture (uploaded or linked), via an exact server-side count."""

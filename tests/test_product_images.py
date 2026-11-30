@@ -9,7 +9,8 @@ from PIL import Image
 from streamlit.testing.v1 import AppTest
 
 import utils.db as db
-from utils.product_images import plan_uploads, sku_from_filename
+import utils.product_image_admin as admin
+from utils.product_images import barcodes_in_filename, name_score, normalize_name, plan_uploads, sku_from_filename
 
 # --- matching files to products ---------------------------------------------------
 
@@ -220,7 +221,7 @@ CHEESE = {"id": "c1p", "name": "Cheese", "name_ar": "جبنة", "sku": "222", "i
 
 @pytest.fixture
 def page(monkeypatch):
-    state = {"calls": [], "top": [], "found": [MILK, CHEESE]}
+    state = {"calls": [], "top": [], "found": [MILK, CHEESE], "missing": [MILK], "missing_args": []}
     monkeypatch.setattr(db, "count_products", lambda **k: 1000)
     monkeypatch.setattr(db, "count_products_with_image", lambda: 250)
     monkeypatch.setattr(db, "fetch_top_products", lambda s, e, n=20: state["top"])
@@ -230,6 +231,14 @@ def page(monkeypatch):
     monkeypatch.setattr(db, "upload_product_image", lambda *a: state["calls"].append(("upload", a)) or "https://u")
     monkeypatch.setattr(db, "set_product_image_link", lambda *a: state["calls"].append(("link", a)))
     monkeypatch.setattr(db, "remove_product_image", lambda *a: state["calls"].append(("remove", a)))
+
+    def missing(offset=0, limit=25, term=""):
+        state["missing_args"].append((offset, limit, term))
+        return state["missing"], 60
+
+    monkeypatch.setattr(db, "fetch_products_missing_images", missing)
+    # Never reach the web from a test.
+    monkeypatch.setattr(admin, "download_image", lambda url: state.setdefault("downloaded", []).append(url) or jpeg())
     return state
 
 
@@ -338,3 +347,104 @@ def test_bulk_unknown_sku_and_bad_file_do_not_stop_the_batch(page, monkeypatch):
     at.file_uploader(key="pimg_bulk_upload_0").upload("111.png", b"not an image", "image/png").run()
     at.button(key="pimg_bulk_save").click().run()
     assert page["calls"] == [] and any("ليس صورة" in e.value for e in at.error)
+
+
+# --- smart matching -------------------------------------------------------------------
+
+
+def test_barcodes_inside_messy_file_names():
+    assert barcodes_in_filename("IMG_6281001234567 (2).jpg") == ["6281001234567"]
+    assert barcodes_in_filename("photo-12345.jpg") == []  # too short to be a barcode
+    assert barcodes_in_filename("لبن 6251234567890 1kg.png") == ["6251234567890"]
+
+
+def test_arabic_spellings_compare_equal():
+    assert normalize_name("حَليب_المراعى-كامل الدسم.jpg") == normalize_name("حليب المراعي كامل الدسم")
+    assert normalize_name("مياه نقيّة.png") == "مياه نقيه"
+
+
+def test_name_score_prefers_the_right_product():
+    milk = {"name_ar": "حليب المراعي كامل الدسم 1 لتر", "name": "Almarai Full Cream Milk 1L"}
+    cheese = {"name_ar": "جبنة بيضاء نابلسية", "name": "White Cheese"}
+    assert name_score("حليب المراعي كامل الدسم.jpg", milk) > 0.7
+    assert name_score("حليب المراعي كامل الدسم.jpg", cheese) < 0.4
+    assert name_score("almarai full cream milk.png", milk) > 0.6
+
+
+def test_plan_matches_by_barcode_in_the_name():
+    plan = plan_uploads(["IMG_111000 copy.jpg"], {"111000": dict(MILK, sku="111000")}, replace_existing=False)
+    assert (plan[0].status, plan[0].matched_by) == ("save", "barcode")
+
+
+def test_plan_name_matches_wait_for_approval():
+    milk = dict(MILK, name_ar="حليب المراعي كامل الدسم")
+    lookup = lambda term: [milk, CHEESE]  # noqa: E731
+    pending = plan_uploads(["حليب المراعي كامل الدسم.jpg"], {}, replace_existing=False, name_lookup=lookup)
+    assert (pending[0].status, pending[0].matched_by, pending[0].will_save) == ("fuzzy_review", "name", False)
+    accepted = plan_uploads(["حليب المراعي كامل الدسم.jpg"], {}, replace_existing=False, name_lookup=lookup, accept_name_matches=True)
+    assert (accepted[0].status, accepted[0].product["id"]) == ("save", "m1")
+    assert accepted[0].label.startswith("بالاسم (")
+
+
+def test_plan_with_no_match_says_so():
+    plan = plan_uploads(["زيت زيتون.jpg"], {}, replace_existing=False, name_lookup=lambda term: [CHEESE])
+    assert plan[0].status == "no_match" and not plan[0].will_save
+
+
+# --- new page features ---------------------------------------------------------------
+
+
+def test_missing_tab_lists_products_without_a_picture_a_page_at_a_time(page):
+    at = run()
+    assert page["missing_args"][0] == (0, 25, "")
+    assert any("60" in c.value and "بلا صورة" in c.value for c in at.caption)
+    assert at.selectbox(key="pimg_missing_pick").value == "m1"
+    at.button(key="pimg_missing_next").click().run()
+    assert page["missing_args"][-1] == (25, 25, "")
+
+
+def test_search_can_show_only_products_without_a_picture(page):
+    at = run()
+    at.text_input(key="pimg_search").input("ح").run()
+    at.text_input(key="pimg_search").input("حليب").run()
+    at.toggle(key="pimg_search_missing_only").set_value(True).run()
+    options = at.selectbox(key="pimg_search_res_pick").options
+    assert options == ["حليب — 111"], "the cheese (which has a picture) is hidden"
+
+
+def test_web_picture_is_downloaded_cleaned_and_stored_in_one_click(page):
+    at = run()
+    panel = "pimg_missing_m1"
+    assert any(b.label.startswith("بحث في") for b in at.get("link_button")), "Google / Bing search buttons"
+    at.text_input(key=f"{panel}_web_url").input("https://example.com/milk.jpg").run()
+    at.button(key=f"{panel}_web_save").click().run()
+    assert page["downloaded"] == ["https://example.com/milk.jpg"]
+    (kind, args), = page["calls"]
+    product_id, data, ctype, old_path = args
+    assert (kind, product_id, ctype, old_path) == ("upload", "m1", "image/webp", None)
+    assert Image.open(BytesIO(data)).size == (600, 600)
+
+
+def test_a_rejected_web_link_is_explained(page, monkeypatch):
+    from utils.web_images import DownloadRejected
+
+    def refuse(url):
+        raise DownloadRejected("الرابط لا يشير إلى صورة — افتح الصورة نفسها وانسخ رابطها.")
+
+    monkeypatch.setattr(admin, "download_image", refuse)
+    at = run()
+    at.text_input(key="pimg_missing_m1_web_url").input("https://example.com/page").run()
+    at.button(key="pimg_missing_m1_web_save").click().run()
+    assert any("لا يشير إلى صورة" in e.value for e in at.error)
+    assert page["calls"] == []
+
+
+def test_bulk_matches_by_name_only_after_approval(page):
+    page["found"] = [dict(MILK, name_ar="حليب المراعي كامل الدسم")]
+    at = run()
+    at.file_uploader(key="pimg_bulk_upload_0").upload("حليب المراعي كامل الدسم.jpg", jpeg(), "image/jpeg").run()
+    assert at.get("button") and not any(b.key == "pimg_bulk_save" for b in at.button), "nothing to save before approval"
+    at.checkbox(key="pimg_bulk_accept_names").check().run()
+    at.button(key="pimg_bulk_save").click().run()
+    (kind, args), = page["calls"]
+    assert (kind, args[0]) == ("upload", "m1")
