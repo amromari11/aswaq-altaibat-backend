@@ -4,3 +4,6 @@ venv/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Supabase CLI link state
+supabase/.temp/

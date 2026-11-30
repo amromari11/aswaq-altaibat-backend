@@ -13,7 +13,7 @@
 //    bundle within budget + a ready-made reply). The customer always gets an answer.
 //
 // Deploy:  supabase functions deploy ai-assistant
-// Secret:  supabase secrets set GEMINI_API_KEY=...   (optional: GEMINI_MODEL, default gemini-2.5-flash)
+// Secret:  supabase secrets set GEMINI_API_KEY=...   (optional: GEMINI_MODEL, a comma-separated list tried in order)
 
 import {
   bundleJson,
@@ -40,11 +40,21 @@ const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 // The public key, like the app itself: the catalog is read under the same rules customers have.
 const SUPABASE_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY") ?? "";
-const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") ?? "gemini-2.5-flash";
+// Tried in order: the next one is used when a model is busy (503), over quota
+// (429), retired (404) or slow. Flash-Lite first: fast, and enough for this job.
+const GEMINI_MODELS = (Deno.env.get("GEMINI_MODEL") ?? "gemini-3.5-flash-lite,gemini-3.8-flash")
+  .split(",").map((m) => m.trim()).filter(Boolean);
+// Fast answers with little reasoning. Gemini 2.x takes a token budget; 3.x a
+// level, and only the Lite models accept "minimal".
+function thinkingFor(model: string) {
+  if (/^gemini-2\./.test(model)) return { thinkingBudget: 0 };
+  return { thinkingLevel: /lite/.test(model) ? "minimal" : "low" };
+}
 
 const MAX_MESSAGE_CHARS = 500;
 const PER_GROUP_ROWS = 30;
-const GEMINI_TIMEOUT_MS = 15_000;
+const GEMINI_TIMEOUT_MS = 8_000; // per model
+const GEMINI_TOTAL_MS = 14_000; // all models together
 const PRODUCT_COLUMNS =
   "id,category_id,name,name_ar,price,discount_price,image_url,unit,stock_quantity,stock_status,is_weekly_offer,is_app_exclusive," +
   "categories!products_category_id_fkey(name_ar)";
@@ -130,37 +140,47 @@ async function askGemini(message: string, history: Turn[], intent: Intent, candi
     ...history.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.text }] })),
     { role: "user", parts: [{ text: userPrompt(message, intent, text, store) }] },
   ];
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        generationConfig: {
-          temperature: 0.5,
-          maxOutputTokens: 1024,
-          responseMimeType: "application/json",
-          responseSchema: GEMINI_SCHEMA,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      }),
+  const body = (model: string) =>
+    JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents,
+      generationConfig: {
+        temperature: 0.5,
+        maxOutputTokens: 1024,
+        responseMimeType: "application/json",
+        responseSchema: GEMINI_SCHEMA,
+        thinkingConfig: thinkingFor(model),
+      },
     });
-    if (!res.ok) {
-      console.warn("gemini", res.status, (await res.text()).slice(0, 300)); // 429 = free quota used up
-      return null;
+
+  const deadline = Date.now() + GEMINI_TOTAL_MS;
+  for (const model of GEMINI_MODELS) {
+    const left = deadline - Date.now();
+    if (left < 1_500) break;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(GEMINI_TIMEOUT_MS, left));
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+        body: body(model),
+      });
+      if (!res.ok) {
+        // 429 = free quota used up, 503 = busy, 404 = retired: try the next model.
+        console.warn("gemini", model, res.status, (await res.text()).slice(0, 300));
+        continue;
+      }
+      const answer = parseGeminiAnswer(await res.json());
+      if (answer) return { ...answer, refs, model };
+      console.warn("gemini", model, "unreadable answer");
+    } catch (e) {
+      console.warn("gemini", model, "failed", String(e).slice(0, 120));
+    } finally {
+      clearTimeout(timer);
     }
-    const answer = parseGeminiAnswer(await res.json());
-    return answer ? { ...answer, refs } : null;
-  } catch (e) {
-    console.warn("gemini failed", e);
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+  return null;
 }
 
 const SHOPPING = new Set(["snacks", "pantry", "recipe", "offers", "search"]);
