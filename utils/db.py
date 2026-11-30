@@ -430,7 +430,7 @@ def delete_product(product_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 PRODUCT_IMAGE_BUCKET = "product-images"
-PRODUCT_IMAGE_FIELDS = "id, name, name_ar, sku, category_id, image_url, image_path, is_active"
+PRODUCT_IMAGE_FIELDS = "id, name, name_ar, sku, category_id, image_url, image_path, is_active, stock_quantity"
 _LOOKUP_CHUNK = 100  # ids/skus per request: keeps the URL short
 
 
@@ -450,6 +450,8 @@ def find_products(term: str, limit: int = 30) -> list[dict]:
         get_supabase()
         .table("products")
         .select(PRODUCT_IMAGE_FIELDS)
+        .eq("is_active", True)
+        .gt("stock_quantity", 0)
         .or_(f"name.ilike.%{term}%,name_ar.ilike.%{term}%,sku.ilike.%{term}%")
         .order("created_at", desc=True)
         .limit(limit)
@@ -463,7 +465,7 @@ def fetch_products_by_skus(skus: list[str]) -> list[dict]:
     sb = get_supabase()
     for i in range(0, len(skus), _LOOKUP_CHUNK):
         chunk = skus[i : i + _LOOKUP_CHUNK]
-        rows += sb.table("products").select(PRODUCT_IMAGE_FIELDS).in_("sku", chunk).execute().data or []
+        rows += sb.table("products").select(PRODUCT_IMAGE_FIELDS).in_("sku", chunk).eq("is_active", True).gt("stock_quantity", 0).execute().data or []
     return rows
 
 
@@ -472,14 +474,14 @@ def fetch_products_by_ids(ids: list[str]) -> list[dict]:
     sb = get_supabase()
     for i in range(0, len(ids), _LOOKUP_CHUNK):
         chunk = ids[i : i + _LOOKUP_CHUNK]
-        rows += sb.table("products").select(PRODUCT_IMAGE_FIELDS).in_("id", chunk).execute().data or []
+        rows += sb.table("products").select(PRODUCT_IMAGE_FIELDS).in_("id", chunk).eq("is_active", True).gt("stock_quantity", 0).execute().data or []
     return rows
 
 
 def fetch_products_missing_images(
     offset: int = 0, limit: int = 25, term: str = "", category_id: str | None = None
 ) -> tuple[list[dict], int]:
-    """Active products with no picture, by Arabic name, one page at a time; plus how many there are
+    """Active in-stock products with no picture, by Arabic name, one page at a time; plus how many there are
     (optionally only those whose name or SKU contains ``term``, or in one category)."""
     query = (
         get_supabase()
@@ -487,6 +489,7 @@ def fetch_products_missing_images(
         .select(PRODUCT_IMAGE_FIELDS, count="exact")
         .is_("image_url", "null")
         .eq("is_active", True)
+        .gt("stock_quantity", 0)
     )
     if category_id:
         query = query.eq("category_id", category_id)

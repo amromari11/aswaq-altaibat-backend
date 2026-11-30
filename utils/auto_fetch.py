@@ -4,7 +4,8 @@ For each product, in order:
   1. Open Food Facts by barcode (the product's SKU is the POS barcode);
   2. Open Food Facts by name (Arabic, then English) - kept only when the found product's name really
      matches ours (``utils.product_images.name_score``), so a random photo is never proposed;
-  3. Google Custom Search images, when its key is configured.
+  3. Web image search for products Open Food Facts doesn't know (typically local Jordanian brands):
+     Google Custom Search when its key is configured, otherwise keyless DuckDuckGo images.
 
 Open Food Facts asks clients to identify themselves and limits name searches to about 10 a minute,
 so name searches are capped per batch (``MAX_NAME_SEARCHES``); barcode lookups are not.
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 import requests
 
 from utils.product_images import name_score
-from utils.web_images import search_images, search_query
+from utils.web_images import keyless_search_images, search_images, search_query
 
 OFF_PRODUCT = "https://world.openfoodfacts.org/api/v2/product/{code}.json"
 OFF_SEARCH = "https://world.openfoodfacts.org/cgi/search.pl"
@@ -33,6 +34,7 @@ SOURCE_LABELS_AR = {
     "off_barcode": "Open Food Facts (باركود)",
     "off_name": "Open Food Facts (الاسم)",
     "web": "بحث الصور",
+    "web_keyless": "بحث الويب (منتج محلي)",
 }
 
 
@@ -128,6 +130,7 @@ def fetch_batch(
     cse_cx: str = "",
     max_name_searches: int = MAX_NAME_SEARCHES,
     workers: int = WORKERS,
+    web_fallback: bool = True,
 ) -> list[Proposal]:
     """One proposal per product, in the order given (``url`` None when nothing was found)."""
     proposals = [Proposal(p) for p in products]
@@ -150,15 +153,27 @@ def fetch_batch(
         if url := off_by_name(prop.product, http=http):
             prop.url, prop.source = url, "off_name"
 
-    # 3. Image search, when configured.
-    if cse_key and cse_cx:
-        for prop in proposals:
-            if prop.found:
-                continue
+    # 3. Web image search for whatever Open Food Facts had nothing for (local brands). Each result is
+    #    only a proposal: the admin approves it in the grid before anything is saved.
+    def by_web(prop: Proposal) -> None:
+        if prop.found:
+            return
+        if cse_key and cse_cx:
             try:
                 results = search_images(search_query(prop.product), cse_key, cse_cx, num=3, http=http)
             except Exception:
                 results = []
             if results:
                 prop.url, prop.source = results[0]["url"], "web"
+                return
+        if web_fallback:
+            name = (prop.product.get("name_ar") or prop.product.get("name") or "").strip()
+            for query in (search_query(prop.product), f"{name} الأردن"):
+                results = keyless_search_images(query, num=3, http=http)
+                if results:
+                    prop.url, prop.source = results[0]["url"], "web_keyless"
+                    return
+
+    for prop in proposals:  # sequential: keyless search is rate-limited
+        by_web(prop)
     return proposals

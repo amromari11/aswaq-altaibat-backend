@@ -70,6 +70,11 @@ class FakeTable:
 
     def eq(self, col, val):
         self.where = (col, val)
+        self.filters.append(("eq", col, val))
+        return self
+
+    def gt(self, col, val):
+        self.filters.append(("gt", col, val))
         return self
 
     def in_(self, col, vals):
@@ -81,6 +86,9 @@ class FakeTable:
         return self
 
     def order(self, *a, **k):
+        return self
+
+    def range(self, a, b):
         return self
 
     def limit(self, n):
@@ -197,6 +205,15 @@ def test_lookups_are_chunked(sb):
     db.fetch_products_by_skus([str(i) for i in range(250)])
     ins = [f for e in sb.log for f in e[4] if f[0] == "in"]
     assert [len(f[2]) for f in ins] == [100, 100, 50]
+
+
+def test_picture_lookups_only_return_active_in_stock_products(sb):
+    db.find_products("حليب")
+    db.fetch_products_by_skus(["1"])
+    db.fetch_products_by_ids(["a"])
+    db.fetch_products_missing_images()
+    for entry in [e for e in sb.log if e[0] == "products"]:
+        assert ("eq", "is_active", True) in entry[4] and ("gt", "stock_quantity", 0) in entry[4]
 
 
 def test_count_with_image_asks_for_non_null_urls(sb):

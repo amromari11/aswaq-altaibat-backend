@@ -80,3 +80,41 @@ def test_name_searches_are_capped_per_batch():
     fetch_batch(many, http=http, max_name_searches=3, workers=1)
     searches = [u for u in http.calls if "search.pl" in u]
     assert len(searches) <= 3 * 2, "at most 3 products searched by name (Arabic and English each)"
+
+
+class DdgHttp:
+    """Open Food Facts knows nothing; DuckDuckGo images does."""
+
+    def __init__(self, results):
+        self.results, self.queries = results, []
+
+    def get(self, url, params=None, headers=None, timeout=None, **kw):
+        assert timeout
+        if "/api/v2/product/" in url:
+            return Resp({"status": 0})
+        if "duckduckgo.com/i.js" in url:
+            self.queries.append(params["q"])
+            return Resp({"results": self.results})
+        if "duckduckgo.com" in url:
+            r = Resp({})
+            r.text = "...vqd=\"4-123456789\"..."
+            return r
+        return Resp({"products": []})
+
+
+def test_local_brand_falls_back_to_keyless_web_search():
+    local = {"id": "j1", "name_ar": "جبنة الجبل", "name": "", "sku": "6291234567890"}
+    http = DdgHttp([
+        {"image": "http://insecure/x.jpg", "width": 800, "height": 800},
+        {"image": "https://i/tiny.jpg", "width": 80, "height": 80},
+        {"image": "https://i/jabal.jpg", "thumbnail": "https://t/j.jpg", "width": 600, "height": 700},
+    ])
+    (prop,) = fetch_batch([local], http=http, max_name_searches=0)
+    assert prop.url == "https://i/jabal.jpg" and prop.source == "web_keyless"
+    assert prop.url and "جبنة الجبل" in http.queries[0]
+
+
+def test_keyless_fallback_can_be_off_and_never_raises():
+    local = {"id": "j1", "name_ar": "جبنة الجبل", "name": "", "sku": "62"}
+    assert fetch_batch([local], http=DdgHttp([]), max_name_searches=0)[0].url is None
+    assert fetch_batch([local], http=DdgHttp([{"image": "https://i/a.jpg"}]), max_name_searches=0, web_fallback=False)[0].url is None

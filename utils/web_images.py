@@ -13,6 +13,7 @@ No Streamlit here, so it can be unit-tested with a fake HTTP client.
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from typing import Callable
 from urllib.parse import quote_plus, urlparse
@@ -66,6 +67,47 @@ def search_images(query: str, key: str, cx: str, *, num: int = 8, http=requests)
         link = item.get("link") or ""
         if link.startswith("https://"):
             out.append({"url": link, "thumb": (item.get("image") or {}).get("thumbnailLink") or link, "title": item.get("title") or ""})
+    return out
+
+
+DDG_PAGE = "https://duckduckgo.com/"
+DDG_IMAGES = "https://duckduckgo.com/i.js"
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+MIN_SIDE = 300  # px: skip thumbnails and icons when the size is known
+
+
+def keyless_search_images(query: str, *, num: int = 5, http=requests) -> list[dict]:
+    """Image results with no API key (DuckDuckGo image search), same shape as ``search_images``.
+
+    Local Jordanian / Levant brands are often missing from Open Food Facts but do show up here.
+    Best effort: any failure (blocked, layout change, offline) returns ``[]``, never raises.
+    """
+    query = (query or "").strip()
+    if not query:
+        return []
+    headers = {"User-Agent": BROWSER_UA, "Referer": DDG_PAGE}
+    try:
+        page = http.get(DDG_PAGE, params={"q": query, "iax": "images", "ia": "images"}, headers=headers, timeout=TIMEOUT_SECONDS)
+        match = re.search(r"vqd=[\"']?([\d-]+)", page.text)
+        if not match:
+            return []
+        res = http.get(
+            DDG_IMAGES,
+            params={"l": "wt-wt", "o": "json", "q": query, "vqd": match.group(1), "f": ",,,,,", "p": "1"},
+            headers=headers,
+            timeout=TIMEOUT_SECONDS,
+        )
+        items = res.json().get("results") or []
+    except Exception:
+        return []
+    out = []
+    for item in items:
+        link = item.get("image") or ""
+        small = min(item.get("width") or MIN_SIDE, item.get("height") or MIN_SIDE) < MIN_SIDE
+        if link.startswith("https://") and not small:
+            out.append({"url": link, "thumb": item.get("thumbnail") or link, "title": item.get("title") or ""})
+        if len(out) >= num:
+            break
     return out
 
 
