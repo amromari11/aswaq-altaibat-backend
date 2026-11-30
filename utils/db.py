@@ -476,9 +476,11 @@ def fetch_products_by_ids(ids: list[str]) -> list[dict]:
     return rows
 
 
-def fetch_products_missing_images(offset: int = 0, limit: int = 25, term: str = "") -> tuple[list[dict], int]:
+def fetch_products_missing_images(
+    offset: int = 0, limit: int = 25, term: str = "", category_id: str | None = None
+) -> tuple[list[dict], int]:
     """Active products with no picture, by Arabic name, one page at a time; plus how many there are
-    (optionally only those whose name or SKU contains ``term``)."""
+    (optionally only those whose name or SKU contains ``term``, or in one category)."""
     query = (
         get_supabase()
         .table("products")
@@ -486,6 +488,8 @@ def fetch_products_missing_images(offset: int = 0, limit: int = 25, term: str = 
         .is_("image_url", "null")
         .eq("is_active", True)
     )
+    if category_id:
+        query = query.eq("category_id", category_id)
     term = _clean_filter_term(term or "")
     if len(term) >= 2:
         query = query.or_(f"name.ilike.%{term}%,name_ar.ilike.%{term}%,sku.ilike.%{term}%")

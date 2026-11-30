@@ -15,6 +15,7 @@ import utils.db as db
 from utils.images import MAX_UPLOAD_BYTES, MIN_SIDE, ImageRejected, prepare_product_image
 from utils.insights import PERIOD_LABELS_AR, period_range
 from utils.product_images import barcodes_in_filename, plan_uploads, sku_from_filename
+from utils.auto_fetch import SOURCE_LABELS_AR, fetch_batch
 from utils.web_images import DownloadRejected, download_image, search_images, search_links, search_query
 
 BULK_LIMIT = 50  # files handled per click: each is processed and uploaded one by one
@@ -220,6 +221,93 @@ def _tab_search() -> None:
     _pick_and_edit(results, "pimg_search_res")
 
 
+def _tab_auto_fetch() -> None:
+    """Find pictures for a batch of products automatically, review them in a grid, save the approved."""
+    st.markdown(
+        "اختر قسماً وعدد المنتجات، ثم اضغط «جلب الصور تلقائياً». نبحث لكل منتج في **Open Food Facts** بالباركود ثم بالاسم"
+        + (" ثم في بحث الصور" if _secret("GOOGLE_CSE_KEY") and _secret("GOOGLE_CSE_CX") else "")
+        + "، وتظهر النتائج للمراجعة — **لا يُحفظ شيء قبل الاعتماد**."
+    )
+    categories = [c for c in db.fetch_categories() if c.get("is_active", True)]
+    names = {c["id"]: c.get("name_ar") or c.get("name") or "—" for c in categories}
+    left, right = st.columns([3, 1])
+    with left:
+        category = st.selectbox("القسم", [None, *names], format_func=lambda i: "كل الأقسام" if i is None else names[i], key="auto_category")
+    with right:
+        size = st.segmented_control("عدد المنتجات", [25, 50], default=25, key="auto_size") or 25
+
+    if st.button("جلب الصور تلقائياً لهذه المجموعة", type="primary", icon=":material/auto_awesome:", key="auto_fetch"):
+        products, total = db.fetch_products_missing_images(0, int(size), "", category)
+        if not products:
+            st.session_state["auto_proposals"] = []
+            st.success("لا توجد منتجات بلا صور في هذا القسم.")
+        else:
+            with st.spinner(f"نبحث عن صور {len(products)} منتجاً…"):
+                proposals = fetch_batch(products, cse_key=_secret("GOOGLE_CSE_KEY"), cse_cx=_secret("GOOGLE_CSE_CX"))
+            st.session_state["auto_proposals"] = [{"product": p.product, "url": p.url, "source": p.source} for p in proposals]
+            st.session_state["auto_round"] = st.session_state.get("auto_round", 0) + 1
+
+    result = st.session_state.pop("auto_result", None)
+    if result:
+        saved, failed = result
+        if saved:
+            st.success(f"تم حفظ {saved} صورة في المخزن.")
+        for name, why in failed:
+            st.error(f"{name}: {why}")
+
+    proposals = st.session_state.get("auto_proposals") or []
+    if not proposals:
+        return
+    found = sum(1 for p in proposals if p["url"])
+    st.caption(f"وُجدت صور لـ {found} من {len(proposals)} منتجاً. أزل علامة «اعتماد» عن أي صورة غير مناسبة.")
+    rnd = st.session_state.get("auto_round", 0)
+
+    def approved() -> list[dict]:
+        return [p for p in proposals if p["url"] and st.session_state.get(f"auto_ok_{rnd}_{p['product']['id']}", True)]
+
+    save_top = st.button(
+        f"اعتماد وحفظ الكل في المخزن ({len(approved())})", type="primary", icon=":material/cloud_upload:", key="auto_save_top"
+    )
+    for start in range(0, len(proposals), 4):
+        cols = st.columns(4)
+        for col, prop in zip(cols, proposals[start : start + 4]):
+            product = prop["product"]
+            with col, st.container(border=True):
+                st.markdown(f"**{product.get('name_ar') or product.get('name') or '—'}**")
+                st.caption(f"الباركود: {product.get('sku') or '—'}")
+                if prop["url"]:
+                    st.image(prop["url"], width=160)
+                    st.caption(SOURCE_LABELS_AR.get(prop["source"] or "", ""))
+                else:
+                    st.info("لم يُعثر على صورة")
+                st.checkbox("اعتماد", value=bool(prop["url"]), disabled=not prop["url"], key=f"auto_ok_{rnd}_{product['id']}")
+    save_bottom = st.button(
+        f"اعتماد وحفظ الكل في المخزن ({len(approved())})", type="primary", icon=":material/cloud_upload:", key="auto_save_bottom"
+    )
+    if not (save_top or save_bottom):
+        return
+
+    chosen = approved()
+    saved, failed, saved_ids = 0, [], set()
+    progress = st.progress(0.0)
+    for n, prop in enumerate(chosen, start=1):
+        product = prop["product"]
+        try:
+            prepared = prepare_product_image(download_image(prop["url"]))
+            db.upload_product_image(product["id"], prepared.data, prepared.content_type, product.get("image_path"))
+            saved += 1
+            saved_ids.add(product["id"])
+        except (DownloadRejected, ImageRejected) as exc:
+            failed.append((product.get("name_ar") or product.get("name") or product["id"], exc.message))
+        except Exception as exc:
+            failed.append((product.get("name_ar") or product.get("name") or product["id"], f"تعذر الحفظ: {exc}"))
+        progress.progress(n / max(len(chosen), 1))
+    # Saved products leave the grid; failed ones stay so they can be retried or unticked.
+    st.session_state["auto_proposals"] = [p for p in proposals if p["product"]["id"] not in saved_ids]
+    st.session_state["auto_result"] = (saved, failed)
+    st.rerun()
+
+
 def _tab_bulk() -> None:
     st.markdown(
         "اسحب عدة صور وأفلتها دفعة واحدة. يُطابَق كل ملف بمنتجه تلقائياً: **برمز المنتج (SKU)** أو **باركود داخل اسم الملف** "
@@ -303,9 +391,13 @@ def render_product_images_page() -> None:
         for name, why in failed:
             st.error(f"{name}: {why}")
 
-    top, missing, search, bulk = st.tabs(["الأكثر مبيعاً بلا صور", "كل المنتجات بلا صور", "بحث ورفع", "رفع جماعي"])
+    top, auto, missing, search, bulk = st.tabs(
+        ["الأكثر مبيعاً بلا صور", "جلب تلقائي ومراجعة", "كل المنتجات بلا صور", "بحث ورفع", "رفع جماعي"]
+    )
     with top:
         _tab_top_sellers()
+    with auto:
+        _tab_auto_fetch()
     with missing:
         _tab_missing()
     with search:

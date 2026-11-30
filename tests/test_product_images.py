@@ -232,11 +232,12 @@ def page(monkeypatch):
     monkeypatch.setattr(db, "set_product_image_link", lambda *a: state["calls"].append(("link", a)))
     monkeypatch.setattr(db, "remove_product_image", lambda *a: state["calls"].append(("remove", a)))
 
-    def missing(offset=0, limit=25, term=""):
-        state["missing_args"].append((offset, limit, term))
+    def missing(offset=0, limit=25, term="", category_id=None):
+        state["missing_args"].append((offset, limit, term) if category_id is None else (offset, limit, term, category_id))
         return state["missing"], 60
 
     monkeypatch.setattr(db, "fetch_products_missing_images", missing)
+    monkeypatch.setattr(db, "fetch_categories", lambda: [{"id": "c1", "name": "Dairy", "name_ar": "ألبان", "is_active": True}])
     # Never reach the web from a test.
     monkeypatch.setattr(admin, "download_image", lambda url: state.setdefault("downloaded", []).append(url) or jpeg())
     return state
@@ -448,3 +449,69 @@ def test_bulk_matches_by_name_only_after_approval(page):
     at.button(key="pimg_bulk_save").click().run()
     (kind, args), = page["calls"]
     assert (kind, args[0]) == ("upload", "m1")
+
+
+# --- batch auto-fetch and review grid ----------------------------------------------------
+
+
+def _fake_batch(monkeypatch, page, found: dict[str, str]):
+    from utils.auto_fetch import Proposal
+
+    def fake(products, **kw):
+        page["batch_kw"] = kw
+        page["batch_ids"] = [p["id"] for p in products]
+        return [Proposal(p, found.get(p["id"]), "off_barcode" if p["id"] in found else None) for p in products]
+
+    monkeypatch.setattr(admin, "fetch_batch", fake)
+
+
+def test_auto_fetch_shows_a_review_grid_and_saves_only_the_approved(page, monkeypatch):
+    yogurt = dict(MILK, id="y1", name_ar="لبن", sku="333")
+    page["missing"] = [MILK, yogurt, dict(MILK, id="z1", name_ar="زعتر", sku="444")]
+    _fake_batch(monkeypatch, page, {"m1": "https://images.openfoodfacts.org/m1.jpg", "y1": "https://images.openfoodfacts.org/y1.jpg"})
+    at = run()
+    at.selectbox(key="auto_category").select("c1").run()
+    at.button(key="auto_fetch").click().run()
+    assert (0, 25, "", "c1") in page["missing_args"], "first 25 without a picture, in the chosen category"
+    assert page["batch_ids"] == ["m1", "y1", "z1"]
+    assert any("وُجدت صور لـ 2 من 3" in c.value for c in at.caption)
+
+    boxes = {c.key.rsplit("_", 1)[-1]: c for c in at.checkbox if c.key.startswith("auto_ok_")}
+    assert boxes["m1"].value and boxes["y1"].value
+    assert not boxes["z1"].value and boxes["z1"].disabled, "nothing found: unticked and cannot be approved"
+    assert any("لم يُعثر على صورة" in i.value for i in at.info)
+
+    boxes["y1"].uncheck().run()  # the admin rejects one picture
+    at.button(key="auto_save_bottom").click().run()
+    assert page["downloaded"] == ["https://images.openfoodfacts.org/m1.jpg"]
+    (kind, args), = page["calls"]
+    assert (kind, args[0], args[2]) == ("upload", "m1", "image/webp")
+    assert any("تم حفظ 1 صورة" in m.value for m in at.success)
+    remaining = {c.key.rsplit("_", 1)[-1] for c in at.checkbox if c.key.startswith("auto_ok_")}
+    assert remaining == {"y1", "z1"}, "the saved product leaves the grid"
+
+
+def test_auto_fetch_keeps_a_failed_picture_for_another_try(page, monkeypatch):
+    from utils.web_images import DownloadRejected
+
+    page["missing"] = [MILK]
+    _fake_batch(monkeypatch, page, {"m1": "https://x.example/m1.jpg"})
+
+    def refuse(url):
+        raise DownloadRejected("الرابط لا يشير إلى صورة — افتح الصورة نفسها وانسخ رابطها.")
+
+    monkeypatch.setattr(admin, "download_image", refuse)
+    at = run()
+    at.button(key="auto_fetch").click().run()
+    at.button(key="auto_save_top").click().run()
+    assert any("لا يشير إلى صورة" in e.value for e in at.error)
+    assert page["calls"] == []
+    assert any(c.key.endswith("_m1") for c in at.checkbox), "still in the grid"
+
+
+def test_auto_fetch_with_nothing_left_says_so(page, monkeypatch):
+    page["missing"] = []
+    _fake_batch(monkeypatch, page, {})
+    at = run()
+    at.button(key="auto_fetch").click().run()
+    assert any("لا توجد منتجات بلا صور" in m.value for m in at.success)
